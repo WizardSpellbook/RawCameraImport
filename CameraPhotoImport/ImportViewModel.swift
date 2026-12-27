@@ -7,174 +7,225 @@ import SwiftUI
 
 enum ImportState {
     case idle
-    case scanning
-    case readyToImport([PhotoFile])
+    case scanning(found: Int)
+    case scanFailed(String)
+    case ready
     case importing(ImportProgress)
     case finished(ImportProgress)
 }
 
+/// Photos captured on the same calendar day, which end up in the same destination folder.
+struct PhotoDay: Identifiable {
+    let date: Date
+    let photos: [PhotoFile]
+    var id: Date { date }
+}
+
 @Observable
 final class ImportViewModel {
-    var sourceURL: URL?
-    var destinationURL: URL?
-    var state: ImportState = .idle
-    var pendingConflict: ImportConflict?
-    var pendingImportFiles: [PhotoFile]?
+    private(set) var sourceURL: URL?
+    private(set) var destinationURL: URL?
+    private(set) var state: ImportState = .idle
+    private(set) var isCancelling = false
 
-    // Selection state for the file list
-    var selectedFileIDs: Set<UUID> = []
+    private(set) var photos: [PhotoFile] = []
+    private(set) var days: [PhotoDay] = []
+    private(set) var selectedIDs: Set<PhotoFile.ID> = []
 
-    // Security-scoped access tokens for URLs restored from bookmarks
-    private var sourceAccessActive = false
-    private var destinationAccessActive = false
+    private(set) var pendingConflict: ImportConflict?
+    var isConfirmingImport = false
 
+    // Cached: resolving bookmarks touches the disk, so it must not happen on every render.
+    private(set) var recentSources: [URL] = []
+    private(set) var recentDestinations: [URL] = []
+
+    private var scopedSource: URL?
+    private var scopedDestination: URL?
+    private var scanTask: Task<Void, Never>?
     private var importTask: Task<Void, Never>?
-    private var conflictContinuation: CheckedContinuation<ConflictResolution, Never>?
+    private var conflictContinuation: CheckedContinuation<ConflictDecision, Never>?
 
-    // MARK: - Recent folders
-
-    var recentSources: [URL] { RecentFolders.urls(for: .source) }
-    var recentDestinations: [URL] { RecentFolders.urls(for: .destination) }
-
-    // MARK: - Folder selection
-
-    func selectSource() {
-        let panel = makePanel(title: "Select Source Folder")
-        if panel.runModal() == .OK, let url = panel.url {
-            stopSourceAccess()
-            sourceURL = url
-            RecentFolders.add(url, for: .source)
-            state = .idle
-        }
+    init() {
+        refreshRecents()
+        if let last = recentDestinations.first { setDestination(last) }
     }
 
-    func selectDestination() {
-        let panel = makePanel(title: "Select Destination Folder")
-        if panel.runModal() == .OK, let url = panel.url {
-            stopDestinationAccess()
-            destinationURL = url
-            RecentFolders.add(url, for: .destination)
-        }
+    // MARK: - Derived state
+
+    var isImporting: Bool {
+        if case .importing = state { true } else { false }
+    }
+
+    var isReady: Bool {
+        if case .ready = state { true } else { false }
+    }
+
+    var canRescan: Bool { sourceURL != nil && !isImporting }
+    var canImport: Bool { isReady && destinationURL != nil && !selectedIDs.isEmpty }
+
+    var selectedPhotos: [PhotoFile] { photos.filter { selectedIDs.contains($0.id) } }
+    var selectedBytes: Int64 { selectedPhotos.reduce(0) { $0 + $1.fileSize } }
+
+    // MARK: - Folders
+
+    func refreshRecents() {
+        recentSources = RecentFolders.urls(for: .source)
+        recentDestinations = RecentFolders.urls(for: .destination)
+    }
+
+    func browseSource() {
+        guard !isImporting, let url = chooseFolder(message: "Choose a camera card or folder with RAW photos")
+        else { return }
+        setSource(url)
+    }
+
+    func browseDestination() {
+        guard !isImporting, let url = chooseFolder(message: "Choose where to organise your photos")
+        else { return }
+        setDestination(url)
     }
 
     func setSource(_ url: URL) {
-        stopSourceAccess()
-        sourceAccessActive = url.startAccessingSecurityScopedResource()
+        guard !isImporting else { return }
+        scanTask?.cancel()
+        scopedSource?.stopAccessingSecurityScopedResource()
+        scopedSource = url.startAccessingSecurityScopedResource() ? url : nil
         sourceURL = url
-        state = .idle
+        RecentFolders.add(url, for: .source)
+        refreshRecents()
+        scan()
     }
 
     func setDestination(_ url: URL) {
-        stopDestinationAccess()
-        destinationAccessActive = url.startAccessingSecurityScopedResource()
+        guard !isImporting else { return }
+        scopedDestination?.stopAccessingSecurityScopedResource()
+        scopedDestination = url.startAccessingSecurityScopedResource() ? url : nil
         destinationURL = url
+        RecentFolders.add(url, for: .destination)
+        refreshRecents()
     }
 
-    private func stopSourceAccess() {
-        if sourceAccessActive { sourceURL?.stopAccessingSecurityScopedResource() }
-        sourceAccessActive = false
-    }
-
-    private func stopDestinationAccess() {
-        if destinationAccessActive { destinationURL?.stopAccessingSecurityScopedResource() }
-        destinationAccessActive = false
-    }
-
-    private func makePanel(title: String) -> NSOpenPanel {
+    private func chooseFolder(message: String) -> URL? {
         let panel = NSOpenPanel()
-        panel.title = title
+        panel.message = message
+        panel.prompt = "Choose"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
-        return panel
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     // MARK: - Scan
 
     func scan() {
-        guard let src = sourceURL else { return }
-        importTask = Task {
-            state = .scanning
+        guard let sourceURL, !isImporting else { return }
+        scanTask?.cancel()
+        setPhotos([])
+        state = .scanning(found: 0)
+
+        scanTask = Task {
             do {
-                let files = try PhotoScanner.scan(directory: src)
+                let found = try await PhotoScanner.scan(directory: sourceURL) { count in
+                    if !Task.isCancelled { self.state = .scanning(found: count) }
+                }
                 guard !Task.isCancelled else { return }
-                selectedFileIDs = Set(files.map(\.id))
-                state = .readyToImport(files)
+                setPhotos(found)
+                state = .ready
             } catch {
-                state = .idle
+                guard !Task.isCancelled else { return }
+                state = .scanFailed(error.localizedDescription)
             }
         }
+    }
+
+    func cancelScan() {
+        scanTask?.cancel()
+        state = .idle
+    }
+
+    private func setPhotos(_ newPhotos: [PhotoFile]) {
+        photos = newPhotos
+        selectedIDs = Set(newPhotos.map(\.id))
+        days = Dictionary(grouping: newPhotos) {
+            Calendar(identifier: .gregorian).startOfDay(for: $0.captureDate)
+        }
+        .map { PhotoDay(date: $0.key, photos: $0.value) }
+        .sorted { $0.date > $1.date }
     }
 
     // MARK: - Selection
 
-    func toggleSelection(_ id: UUID) {
-        if selectedFileIDs.contains(id) {
-            selectedFileIDs.remove(id)
+    func toggle(_ photo: PhotoFile) {
+        if selectedIDs.remove(photo.id) == nil { selectedIDs.insert(photo.id) }
+    }
+
+    func isFullySelected(_ day: PhotoDay) -> Bool {
+        day.photos.allSatisfy { selectedIDs.contains($0.id) }
+    }
+
+    func toggle(_ day: PhotoDay) {
+        let ids = day.photos.map(\.id)
+        if isFullySelected(day) {
+            selectedIDs.subtract(ids)
         } else {
-            selectedFileIDs.insert(id)
+            selectedIDs.formUnion(ids)
         }
     }
 
-    func selectAll(_ files: [PhotoFile]) {
-        selectedFileIDs = Set(files.map(\.id))
-    }
-
-    func deselectAll() {
-        selectedFileIDs = []
-    }
+    func selectAll() { selectedIDs = Set(photos.map(\.id)) }
+    func deselectAll() { selectedIDs = [] }
 
     // MARK: - Import
 
-    /// Filters selected files and shows the confirmation alert.
-    func requestImport(from files: [PhotoFile]) {
-        let selected = files.filter { selectedFileIDs.contains($0.id) }
-        pendingImportFiles = selected
-    }
+    func startImport() {
+        guard canImport, let destinationURL else { return }
+        let files = selectedPhotos
+        isCancelling = false
+        state = .importing(ImportProgress(files: files))
 
-    /// Called when the user confirms the import alert.
-    func confirmImport() {
-        guard let files = pendingImportFiles, let dst = destinationURL else { return }
-        pendingImportFiles = nil
         importTask = Task {
-            let importer = PhotoImporter()
-            await importer.importFiles(
+            let result = await PhotoImporter.importFiles(
                 files,
-                to: dst,
-                conflictHandler: { [weak self] conflict in
-                    await self?.askUser(about: conflict) ?? .skip
-                },
-                progressHandler: { [weak self] progress in
-                    self?.state = .importing(progress)
-                }
+                to: destinationURL,
+                onConflict: { await self.askUser(about: $0) },
+                onProgress: { self.state = .importing($0) }
             )
-            if case .importing(let progress) = state {
-                state = .finished(progress)
-            }
+            isCancelling = false
+            state = .finished(result)
         }
     }
 
+    /// Stops after the file being copied right now; the import task then reports what was done.
     func cancelImport() {
+        guard isImporting else { return }
+        isCancelling = true
         importTask?.cancel()
-        importTask = nil
-        conflictContinuation?.resume(returning: .skip)
-        conflictContinuation = nil
-        pendingConflict = nil
-        pendingImportFiles = nil
-        state = .idle
+        resolveConflict(ConflictDecision(resolution: .cancelImport))
     }
 
-    func resolveConflict(_ resolution: ConflictResolution) {
+    /// Returns to the photo grid. After a clean import nothing stays selected; otherwise the selection
+    /// is kept so the import can be retried (finished files are recognised and skipped).
+    func dismissResult() {
+        guard case .finished(let result) = state else { return }
+        if !result.wasCancelled && result.failures.isEmpty { deselectAll() }
+        state = .ready
+    }
+
+    func showDestinationInFinder() {
+        if let destinationURL { NSWorkspace.shared.open(destinationURL) }
+    }
+
+    // MARK: - Conflicts
+
+    func resolveConflict(_ decision: ConflictDecision) {
         pendingConflict = nil
-        conflictContinuation?.resume(returning: resolution)
+        conflictContinuation?.resume(returning: decision)
         conflictContinuation = nil
     }
 
-    // MARK: - Conflict bridge
-
-    private func askUser(about conflict: ImportConflict) async -> ConflictResolution {
-        await withCheckedContinuation { continuation in
+    private func askUser(about conflict: ImportConflict) async -> ConflictDecision {
+        guard !Task.isCancelled else { return ConflictDecision(resolution: .cancelImport) }
+        return await withCheckedContinuation { continuation in
             conflictContinuation = continuation
             pendingConflict = conflict
         }

@@ -7,40 +7,62 @@ import SwiftUI
 
 struct ConflictResolutionView: View {
     let conflict: ImportConflict
-    let onResolve: (ConflictResolution) -> Void
+    let onResolve: (ConflictDecision) -> Void
+
+    @State private var appliesToAll = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("File Already Exists")
-                .font(.headline)
-
             VStack(alignment: .leading, spacing: 4) {
-                Text(conflict.file.filename)
-                    .fontWeight(.medium)
-                Text(conflict.destinationURL.path(percentEncoded: false))
-                    .font(.caption)
+                Text("A different “\(conflict.file.filename)” already exists")
+                    .font(.headline)
+                Text("Replacing permanently removes the photo in the destination.")
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
             }
 
-            Text("A file with this name already exists at the destination. What would you like to do?")
-                .foregroundStyle(.secondary)
+            HStack(spacing: 16) {
+                preview("In Destination", url: conflict.destinationURL)
+                preview("From Source", url: conflict.file.sourceURL)
+            }
 
-            Divider()
+            Toggle("Do this for all remaining conflicts", isOn: $appliesToAll)
 
-            HStack(spacing: 8) {
-                Button("Skip") { onResolve(.skip) }
+            HStack {
+                Button("Cancel Import", role: .cancel) { resolve(.cancelImport) }
                     .keyboardShortcut(.cancelAction)
-                Button("Skip All") { onResolve(.skipAll) }
                 Spacer()
-                Button("Replace") { onResolve(.replace) }
-                    .buttonStyle(.borderedProminent)
-                Button("Replace All") { onResolve(.replaceAll) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                Button("Replace", role: .destructive) { resolve(.replace) }
+                Button("Skip") { resolve(.skip) }
+                Button("Keep Both") { resolve(.keepBoth) }
+                    .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
-        .frame(minWidth: 420)
+        .padding(20)
+        .frame(width: 520)
+        .interactiveDismissDisabled()
+    }
+
+    private func resolve(_ resolution: ConflictResolution) {
+        onResolve(ConflictDecision(resolution: resolution, appliesToAll: appliesToAll))
+    }
+
+    private func preview(_ title: LocalizedStringKey, url: URL) -> some View {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+            PhotoThumbnail(url: url, size: 240)
+                .aspectRatio(3 / 2, contentMode: .fit)
+                .clipShape(.rect(cornerRadius: 8))
+            Group {
+                Text(Int64(values?.fileSize ?? 0), format: .byteCount(style: .file))
+                if let date = values?.contentModificationDate {
+                    Text("Modified \(date, format: .dateTime)")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
