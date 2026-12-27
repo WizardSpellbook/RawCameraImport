@@ -13,18 +13,29 @@ xcodebuild -project CameraPhotoImport.xcodeproj -scheme CameraPhotoImport -confi
 
 ## Project Overview
 
-A macOS SwiftUI application for importing photos from cameras. Currently in early scaffolding stage — the main UI is a placeholder.
+A macOS SwiftUI app that copies RAW photos from a camera card or folder into `destination/YYYY/YYYY-MM-DD/`, based on EXIF capture date. Photos are copied, never moved.
 
 **Key settings:**
 - macOS deployment target: 26.4
-- Bundle ID: `entirium.CameraPhotoImport`
-- App sandbox enabled with `ENABLE_USER_SELECTED_FILES = readonly` (user-selected filesystem read access)
+- Bundle ID: `entirium.RAWCameraImport`
+- Swift 6 language mode with default `MainActor` isolation; code that runs off the main actor is marked `nonisolated` / `@concurrent`
+- App sandbox with `ENABLE_USER_SELECTED_FILES = readwrite`; folders are remembered through security-scoped bookmarks
 - Hardened runtime enabled
-- No external Swift Package Manager dependencies
+- No external dependencies; there is no test target
 
 ## Architecture
 
-- `CameraPhotoImportApp.swift` — `@main` entry point, single `WindowGroup` containing `ContentView`
-- `ContentView.swift` — main window UI (currently placeholder)
+- `CameraPhotoImportApp.swift` — `@main` entry point, single window, menu commands, quit confirmation during an import
+- `ImportViewModel.swift` — all UI state: folders, scan, selection, import, conflict prompts
+- `PhotoScanner.swift` — finds RAW files and reads their EXIF date
+- `PhotoImporter.swift` — copies files; owns naming, duplicate detection and conflict rules
+- `RecentFolders.swift` — bookmark persistence
+- `ContentView.swift`, `FolderPicker.swift`, `PhotoGridView.swift`, `PhotoThumbnail.swift`, `ConflictResolutionView.swift` — UI
 
-Standard SwiftUI + MVVM structure is expected as the app grows. The `readonly` user-selected file entitlement signals the core feature: letting users pick a camera/SD card source and reading photo files from it.
+## Rules to preserve
+
+- Never write directly to a photo's final name: copy to a temporary file, then rename. Never delete an existing photo before its replacement is fully copied.
+- "Replace" must not touch files written in the same run or files that are themselves being imported.
+- EXIF dates are camera wall-clock time; do not apply the EXIF UTC offset.
+- Thumbnails use ImageIO: `QLThumbnailGenerator` returned black images for DNG files without an embedded preview (seen on macOS 27.2).
+- Photos protected in-camera can arrive locked (`uchg`); unlock the temporary copy before renaming it.

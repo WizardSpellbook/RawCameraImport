@@ -6,328 +6,266 @@
 import SwiftUI
 
 struct ContentView: View {
-    @State private var viewModel = ImportViewModel()
+    @Bindable var viewModel: ImportViewModel
 
     var body: some View {
         VStack(spacing: 0) {
-            folderSelectionSection
+            folderBar
             Divider()
-            contentSection
-            progressStrip
-        }
-        .frame(minWidth: 600, minHeight: isExpanded ? 400 : nil)
-        .fixedSize(horizontal: false, vertical: !isExpanded)
-        .animation(.easeInOut(duration: 0.2), value: isExpanded)
-        .sheet(item: $viewModel.pendingConflict) { conflict in
-            ConflictResolutionView(conflict: conflict) { resolution in
-                viewModel.resolveConflict(resolution)
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showsActionBar {
+                Divider()
+                actionBar
             }
+        }
+        .frame(minWidth: 680, minHeight: 480)
+        .sheet(item: Binding(get: { viewModel.pendingConflict }, set: { _ in })) { conflict in
+            ConflictResolutionView(conflict: conflict, onResolve: viewModel.resolveConflict)
+                .id(conflict.id)
         }
         .alert(
-            importAlertTitle,
-            isPresented: .init(
-                get: { viewModel.pendingImportFiles != nil },
-                set: { if !$0 { viewModel.pendingImportFiles = nil } }
-            ),
-            presenting: viewModel.pendingImportFiles
-        ) { files in
-            Button("Import \(files.count) file\(files.count == 1 ? "" : "s")") {
-                viewModel.confirmImport()
+            viewModel.selectedIDs.count == 1 ? "Import 1 photo?" : "Import \(viewModel.selectedIDs.count) photos?",
+            isPresented: $viewModel.isConfirmingImport
+        ) {
+            Button("Import") { viewModel.startImport() }
+                .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let destination = viewModel.destinationURL {
+                Text("They will be copied into dated folders in “\(FileManager.default.displayName(atPath: destination.path))”. The originals stay where they are.")
             }
-            .keyboardShortcut(.defaultAction)
-            Button("Cancel", role: .cancel) {
-                viewModel.pendingImportFiles = nil
-            }
-        } message: { files in
-            if let dst = viewModel.destinationURL {
-                Text("Copy \(files.count) RAW file\(files.count == 1 ? "" : "s") to \(dst.path(percentEncoded: false))?")
-            }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            viewModel.refreshRecents()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            viewModel.refreshRecents()
         }
     }
 
-    // MARK: - Folder Selection
+    // MARK: - Folders
 
-    private var folderSelectionSection: some View {
-        VStack(spacing: 12) {
-            folderRow(
-                label: "Source",
+    private var folderBar: some View {
+        HStack(spacing: 10) {
+            FolderPicker(
+                title: "Import from",
+                placeholder: "Camera card or folder",
+                systemImage: "sdcard",
                 url: viewModel.sourceURL,
-                placeholder: "Select a folder to import from",
                 recents: viewModel.recentSources,
-                onBrowse: { viewModel.selectSource() },
-                onSelectRecent: { viewModel.setSource($0) }
+                onBrowse: viewModel.browseSource,
+                onSelect: viewModel.setSource
             )
-            folderRow(
-                label: "Destination",
-                url: viewModel.destinationURL,
-                placeholder: "Select a folder to organize photos into",
-                recents: viewModel.recentDestinations,
-                onBrowse: { viewModel.selectDestination() },
-                onSelectRecent: { viewModel.setDestination($0) }
-            )
-        }
-        .padding()
-    }
-
-    private func folderRow(
-        label: String,
-        url: URL?,
-        placeholder: String,
-        recents: [URL],
-        onBrowse: @escaping () -> Void,
-        onSelectRecent: @escaping (URL) -> Void
-    ) -> some View {
-        HStack {
-            Text(label)
-                .frame(width: 80, alignment: .trailing)
+            Image(systemName: "arrow.right")
                 .foregroundStyle(.secondary)
-            Group {
-                if let url {
-                    Text(url.path(percentEncoded: false))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    Text(placeholder)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Menu("Choose…") {
-                Button("Browse…", action: onBrowse)
-                if !recents.isEmpty {
-                    Divider()
-                    ForEach(recents, id: \.self) { recent in
-                        Button(recent.lastPathComponent) {
-                            onSelectRecent(recent)
-                        }
-                    }
-                }
-            }
-            .fixedSize()
+                .accessibilityHidden(true)
+            FolderPicker(
+                title: "Organise into",
+                placeholder: "Photo library folder",
+                systemImage: "folder",
+                url: viewModel.destinationURL,
+                recents: viewModel.recentDestinations,
+                onBrowse: viewModel.browseDestination,
+                onSelect: viewModel.setDestination
+            )
         }
+        .padding(16)
+        .disabled(viewModel.isImporting)
     }
 
     // MARK: - Content
 
     @ViewBuilder
-    private var contentSection: some View {
+    private var content: some View {
         switch viewModel.state {
-        case .idle, .scanning:
-            idleView
-        case .readyToImport(let files):
-            fileListView(files: files)
-        case .importing(let progress):
-            importingView(progress: progress)
-        case .finished(let progress):
-            finishedView(progress: progress)
-        }
-    }
+        case .idle:
+            ContentUnavailableView {
+                Label("Import RAW Photos", systemImage: "camera")
+            } description: {
+                Text("Choose a camera card or folder, or drop one on “Import from”. Photos are copied into folders by capture date.")
+            } actions: {
+                if viewModel.sourceURL == nil {
+                    Button("Choose Source…") { viewModel.browseSource() }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Scan Again") { viewModel.scan() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
 
-    private var isExpanded: Bool {
-        switch viewModel.state {
-        case .readyToImport, .importing, .finished: return true
-        default: return false
-        }
-    }
-
-    private var importAlertTitle: String {
-        guard let files = viewModel.pendingImportFiles else { return "" }
-        return files.isEmpty ? "No Files Selected" : "Ready to Import"
-    }
-
-    // MARK: - Idle
-
-    private var idleView: some View {
-        HStack {
-            if viewModel.sourceURL == nil || viewModel.destinationURL == nil {
-                Text("Select source and destination folders to begin.")
+        case .scanning(let found):
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(found == 0 ? "Looking for RAW photos…" : "Found ^[\(found) photo](inflect: true)…")
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if viewModel.sourceURL != nil && viewModel.destinationURL != nil {
-                Button("Scan") { viewModel.scan() }
-                    .buttonStyle(.borderedProminent)
-            }
-        }
-        .padding()
-    }
-
-    // MARK: - File List
-
-    private func fileListView(files: [PhotoFile]) -> some View {
-        VStack(spacing: 0) {
-            // Select All / Deselect All toolbar
-            HStack {
-                Text("\(viewModel.selectedFileIDs.count) of \(files.count) selected")
-                    .foregroundStyle(.secondary)
-                    .font(.subheadline)
-                Spacer()
-                Button("Select All") { viewModel.selectAll(files) }
-                    .disabled(viewModel.selectedFileIDs.count == files.count)
-                Button("Deselect All") { viewModel.deselectAll() }
-                    .disabled(viewModel.selectedFileIDs.isEmpty)
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            List(files) { file in
-                HStack(spacing: 10) {
-                    Toggle(
-                        isOn: Binding(
-                            get: { viewModel.selectedFileIDs.contains(file.id) },
-                            set: { _ in viewModel.toggleSelection(file.id) }
-                        )
-                    ) {
-                        EmptyView()
-                    }
-                    .toggleStyle(.checkbox)
-                    .labelsHidden()
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(file.filename)
-                        Text(file.captureDate.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                Button("Cancel") { viewModel.cancelScan() }
+                    .keyboardShortcut(.cancelAction)
             }
 
-            Divider()
-
-            // Bottom bar
-            HStack {
-                Button("Rescan") { viewModel.scan() }
-                    .buttonStyle(.bordered)
-                Spacer()
-                Button("Import \(viewModel.selectedFileIDs.count) file\(viewModel.selectedFileIDs.count == 1 ? "" : "s")") {
-                    viewModel.requestImport(from: files)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.selectedFileIDs.isEmpty || viewModel.destinationURL == nil)
+        case .scanFailed(let reason):
+            ContentUnavailableView {
+                Label("Couldn’t Read This Folder", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(reason)
+            } actions: {
+                Button("Try Again") { viewModel.scan() }
             }
-            .padding()
+
+        case .ready where viewModel.photos.isEmpty:
+            ContentUnavailableView {
+                Label("No RAW Photos Found", systemImage: "photo.on.rectangle.angled")
+            } description: {
+                Text("This folder and its subfolders contain no supported RAW files.")
+            } actions: {
+                Button("Choose Another Folder…") { viewModel.browseSource() }
+            }
+
+        case .ready, .importing:
+            PhotoGridView(viewModel: viewModel)
+                .disabled(viewModel.isImporting)
+
+        case .finished(let result):
+            ImportResultView(
+                result: result,
+                onShowInFinder: viewModel.showDestinationInFinder,
+                onDone: viewModel.dismissResult
+            )
         }
     }
 
-    // MARK: - Importing
+    // MARK: - Action bar
 
-    private func importingView(progress: ImportProgress) -> some View {
-        VStack(spacing: 0) {
-            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            HStack {
-                Text("\(progress.completed) of \(progress.total) copied")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel") { viewModel.cancelImport() }
-                    .buttonStyle(.bordered)
-            }
-            .padding()
-        }
+    private var showsActionBar: Bool {
+        viewModel.isImporting || (viewModel.isReady && !viewModel.photos.isEmpty)
     }
-
-    // MARK: - Finished
-
-    private func finishedView(progress: ImportProgress) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(.green)
-            Text("Import Complete")
-                .font(.headline)
-            HStack(spacing: 24) {
-                statBadge(label: "Copied", value: progress.completed - progress.skipped - progress.replaced - progress.errors.count)
-                statBadge(label: "Replaced", value: progress.replaced)
-                statBadge(label: "Skipped", value: progress.skipped)
-                if !progress.errors.isEmpty {
-                    statBadge(label: "Errors", value: progress.errors.count)
-                        .foregroundStyle(.red)
-                }
-            }
-            if !progress.errors.isEmpty {
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(progress.errors, id: \.filename) { err in
-                            Text("• \(err.filename): \(err.reason)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                }
-                .frame(maxHeight: 100)
-            }
-            Button("Done") { viewModel.state = .idle }
-                .buttonStyle(.borderedProminent)
-        }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func statBadge(label: String, value: Int) -> some View {
-        VStack(spacing: 2) {
-            Text("\(value)")
-                .font(.title2.monospacedDigit())
-                .fontWeight(.semibold)
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: - Progress Strip
 
     @ViewBuilder
-    private var progressStrip: some View {
-        switch viewModel.state {
-        case .scanning:
-            progressStripContent(label: "Scanning for RAW files…", value: nil, filename: nil)
-        case .importing(let progress):
-            progressStripContent(
-                label: "\(progress.completed) of \(progress.total)",
-                value: progress.fraction,
-                filename: progress.currentFilename
-            )
-        default:
-            EmptyView()
-        }
-    }
-
-    private func progressStripContent(label: String, value: Double?, filename: String?) -> some View {
-        VStack(spacing: 4) {
-            Divider()
-            VStack(spacing: 6) {
-                if let value {
-                    ProgressView(value: value)
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                }
-                HStack {
-                    Text(label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let filename, !filename.isEmpty {
-                        Text(filename)
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+    private var actionBar: some View {
+        if case .importing(let progress) = viewModel.state {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: progress.fraction)
+                    HStack {
+                        Text("\(progress.completed) of \(progress.total)")
+                            .monospacedDigit()
+                        Spacer()
+                        Text(viewModel.isCancelling ? "Finishing current photo…" : progress.currentFilename)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Button("Cancel") { viewModel.cancelImport() }
+                    .disabled(viewModel.isCancelling)
+            }
+            .padding(16)
+        } else {
+            HStack(spacing: 12) {
+                Text("\(viewModel.selectedIDs.count) of \(viewModel.photos.count) selected · \(viewModel.selectedBytes, format: .byteCount(style: .file))")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Button("Select All") { viewModel.selectAll() }
+                    .disabled(viewModel.selectedIDs.count == viewModel.photos.count)
+                Button("Deselect All") { viewModel.deselectAll() }
+                    .disabled(viewModel.selectedIDs.isEmpty)
+                Spacer()
+                if viewModel.destinationURL == nil {
+                    Button("Choose Destination…") { viewModel.browseDestination() }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Import ^[\(viewModel.selectedIDs.count) Photo](inflect: true)") {
+                        viewModel.isConfirmingImport = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!viewModel.canImport)
                 }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
+            .padding(16)
         }
     }
 }
 
+private struct ImportResultView: View {
+    let result: ImportProgress
+    let onShowInFinder: () -> Void
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Image(systemName: symbol)
+                .font(.system(size: 48))
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.title2.weight(.semibold))
+
+            HStack(spacing: 32) {
+                stat("Copied", result.copied)
+                if result.replaced > 0 { stat("Replaced", result.replaced) }
+                if result.alreadyImported > 0 { stat("Already Imported", result.alreadyImported) }
+                if result.skipped > 0 { stat("Skipped", result.skipped) }
+                if !result.failures.isEmpty { stat("Failed", result.failures.count) }
+                if result.wasCancelled { stat("Not Processed", result.total - result.completed) }
+            }
+
+            if !result.failures.isEmpty {
+                List(result.failures) { failure in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(failure.filename)
+                        Text(failure.reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .textSelection(.enabled)
+                }
+                .frame(maxWidth: 520, maxHeight: 200)
+                .clipShape(.rect(cornerRadius: 8))
+            }
+
+            HStack {
+                Button("Show in Finder", action: onShowInFinder)
+                Button("Done", action: onDone)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+    }
+
+    private var title: LocalizedStringKey {
+        if result.wasCancelled { "Import Cancelled" }
+        else if !result.failures.isEmpty { "Some Photos Weren’t Imported" }
+        else { "Import Complete" }
+    }
+
+    private var symbol: String {
+        if result.wasCancelled { "xmark.circle.fill" }
+        else if !result.failures.isEmpty { "exclamationmark.triangle.fill" }
+        else { "checkmark.circle.fill" }
+    }
+
+    private var tint: Color {
+        if result.wasCancelled { .secondary }
+        else if !result.failures.isEmpty { .orange }
+        else { .green }
+    }
+
+    private func stat(_ label: LocalizedStringKey, _ value: Int) -> some View {
+        VStack(spacing: 2) {
+            Text(value, format: .number)
+                .font(.title2.monospacedDigit().weight(.semibold))
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 #Preview {
-    ContentView()
+    ContentView(viewModel: ImportViewModel())
 }
